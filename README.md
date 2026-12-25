@@ -13,7 +13,7 @@ the tools that consume it sit in the English-wordplay lane.
 
 ## Status
 
-**v0.9.1.** taar opened at the extraction trigger — `yo` (ping/ICMP) and
+**v0.10.0.** taar opened at the extraction trigger — `yo` (ping/ICMP) and
 `dig` (DNS) shipped with a byte-identical `ipv4.cyr`, and that duplication is
 the signal to extract — then grows per-protocol as each consumer folds in.
 All three consumers are on `[deps.taar]` today; `whirl` (HTTP/S) drove the
@@ -59,7 +59,7 @@ git+tag once published):
 [deps.taar]
 git = "https://github.com/MacCracken/taar.git"
 path = "../taar"
-tag = "0.9.1"
+tag = "0.10.0"
 modules = ["dist/taar.cyr"]
 ```
 
@@ -74,21 +74,27 @@ block of `include "lib/syscalls.cyr"` / `include "lib/fmt.cyr"` at the top of
 `[deps] stdlib` also lists `assert` and `alloc` for the test suite, but those
 no longer reach consumers.
 
+The consumer's own cyrius pin must be **6.7.22 or later**: that release added the
+`syscalls` wrappers 0.10.0 uses. The AGNOS arm runs in full on agnos 1.57.20 or
+later. On an older kernel it still works, with the differences
+[ADR 0001](docs/adr/0001-one-socket-and-resolver-contract.md) lists.
+
 ## Build & test
 
-Requires the cyrius toolchain pinned in `cyrius.cyml` (`6.7.18`); run
+Requires the cyrius toolchain pinned in `cyrius.cyml` (`6.7.24`); run
 `cyrius deps` first to vendor the stdlib into `lib/`.
 
 ```sh
 cyrius audit                                        # fmt + lint + docs + tests + bench
-cyrius test tests/                                  # tests/taar.tcyr — 221 assertions
+cyrius test tests/                                  # tests/taar.tcyr — 236 assertions
 cyrius test --aarch64 tests/                        # same suite on aarch64 (needs qemu-user)
 cyrius bench benches/                               # codec / parser timings
 cyrius build programs/smoke.cyr build/taar-smoke    # compiles + round-trips an address
 cyrius distlib                                      # regenerate dist/taar.cyr + .deps
 ```
 
-Live checks need a real resolver, so they are not CI jobs:
+Live checks need a real resolver. CI runs both programs against the fake one
+below:
 
 ```sh
 cyrius build programs/resolve-smoke.cyr build/taar-resolve            # DNS over UDP
@@ -99,7 +105,7 @@ The DNS truncation path can't be unit-tested — no live resolver truncates on
 demand — so `tests/integration/` stands up a fake resolver that answers
 differently over UDP and TCP, inside `unshare -rn` so it can hold port 53
 without root. It also simulates a TCP/53 that drops SYNs and a reply forged
-from the wrong port. The script builds its own binary from the checkout, and
+from the wrong port. The script builds its own binaries from the checkout, and
 runs in CI:
 
 ```sh
@@ -109,7 +115,8 @@ tests/integration/tc_fallback.sh
 Nameserver failover gets the same treatment, with several fake nameservers
 per case behind a private `resolv.conf`: a dead, silent, SERVFAIL or REFUSED
 server hands over to the next, NXDOMAIN does not, `options timeout:` /
-`attempts:` are honoured, and a resolve survives a stop/continue mid-wait:
+`attempts:` are honoured, a resolve survives a stop/continue mid-wait, and a
+server that keeps sending without answering holds it no longer than a silent one:
 
 ```sh
 tests/integration/resolver.sh
@@ -131,8 +138,8 @@ tests/agnos/run.sh
 - [`CHANGELOG.md`](CHANGELOG.md) — release history (the only record of it).
 - [`docs/development/state.md`](docs/development/state.md) — current snapshot:
   module surface, consumer adoption, what is and isn't verified.
-- [`docs/development/roadmap.md`](docs/development/roadmap.md) — forward work
-  by release (0.7.x – 1.0.0) and the trigger each backlog module waits on.
+- [`docs/development/roadmap.md`](docs/development/roadmap.md) — forward work,
+  and what each item waits on.
 - [`docs/audit/`](docs/audit/) — dated P(-1) review reports; the latest is
   [2026-11-08](docs/audit/2026-11-08-audit.md).
 - [`docs/adr/`](docs/adr/) — decision records. [0001](docs/adr/0001-one-socket-and-resolver-contract.md)

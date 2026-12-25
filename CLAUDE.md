@@ -92,7 +92,7 @@ either redundant (say so in a comment) or untested.
 
 **AGNOS kernel behaviour taar relies on, or works around, gets a check** in
 `tests/agnos/selftest.cyr`, labelled `kernel:` when it is a canary rather than
-a taar guard (the one-datagram UDP slot is the first). The harness boots the
+a taar guard (the depth of the UDP queue is one). The harness boots the
 agnos release pinned by SHA-256 in `tests/agnos/pins.sh`; a bump is a new test
 environment, so bump deliberately and record it in the CHANGELOG.
 

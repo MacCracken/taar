@@ -43,6 +43,7 @@ var _AG_TCP_REFUSE = 7203;
 var _AG_TCP_HOLE   = 7204;
 var _AG_TCP_SINK   = 7205;
 var _AG_TCP_SLOW   = 7206;
+var _AG_TCP_RESET  = 7207;
 
 # Write a NUL-terminated string to stdout (the serial console). Returns its length.
 fn _ag_puts(s): i64 {
@@ -121,6 +122,15 @@ fn ag_lease() {
     # With no lease and no resolv.conf, AGNOS falls back to 8.8.8.8: it runs no
     # local resolver, so Linux's 127.0.0.1 would answer nothing here.
     _ag_eq(_taar_plat_dns_fallback(), taar_ipv4_parse("8.8.8.8"), "lease: the AGNOS fallback stays 8.8.8.8");
+    return 0;
+}
+
+# The resolver's deadlines rest on this clock. Standing still it would only
+# lengthen them, so nothing else here would notice.
+fn ag_clock() {
+    var t0 = _taar_plat_now_ms();
+    sys_sleep_ms(50);
+    _ag_within(_taar_plat_now_ms() - t0, 45, 2000, "clock: the resolver's clock runs in milliseconds");
     return 0;
 }
 
@@ -240,25 +250,69 @@ fn ag_udp_fresh_peer() {
     var port = load64(&_taar_ag_udp_port + b * 8);
     sys_udp_send(taar_ipv4_parse("127.0.0.1"), (port << 16) | port, "self", 4);
     _ag_eq(taar_udp_recv(b, &buf, 64), 4, "udp: a fresh socket accepts any sender until its first send");
+    taar_udp_set_timeout_ms(b, 20);
+    _ag_eq(taar_udp_recv(b, &buf, 64), TAAR_ERR_TIMEOUT, "udp: ... and times out when nothing is waiting");
     taar_udp_close(b);
     return 0;
 }
 
-# Kernel canary, not a taar guard: an AGNOS UDP listener holds ONE unread
-# datagram, and a later arrival overwrites it (net_handle_udp). taar's
-# socket.cyr documents what that costs — a datagram landing after the real
-# reply but before taar polls evicts it — so if a kernel bump ever queues
-# datagrams, this goes red and that note gets rewritten.
-fn ag_udp_one_slot() {
+# Kernel canary, not a taar guard: an AGNOS UDP listener queues four unread
+# datagrams, oldest first, and drops the next arrival. taar_udp_recv reads that
+# many per poll (_TAAR_AG_UDP_QUEUE), so if a kernel bump ever changes the depth
+# this goes red and the constant and socket.cyr's note 5 move with it.
+fn ag_udp_queue() {
     var fd = taar_udp_open();
     taar_udp_send(fd, _AG_HOST, _AG_UDP_BURST, "burst", 5);
-    sys_sleep_ms(200);                      # both datagrams land before we look
+    sys_sleep_ms(200);                      # all six datagrams land before we look
     var from[16];
     var buf[64];
-    var first = sys_udp_recv(fd, &buf, 64, &from);
-    var second = sys_udp_recv(fd, &buf, 64, &from);
-    _ag_eq(first, 10, "kernel: a UDP listener keeps only the later of two datagrams");
-    _ag_eq(second, 0, "kernel: ... and nothing else is queued");
+    var seen = 0;                           # the lengths read, a digit each
+    var n = 0;
+    var i = 0;
+    while (i < 8) {
+        n = sys_udp_recv(fd, &buf, 64, &from);
+        if (n <= 0) { break; }
+        seen = seen * 10 + n;
+        i = i + 1;
+    }
+    _ag_eq(seen, 1234, "kernel: a UDP listener queues four datagrams, oldest first, and drops the rest");
+    _ag_eq(i, _TAAR_AG_UDP_QUEUE, "kernel: ... as many as taar reads per poll");
+    taar_udp_close(fd);
+    return 0;
+}
+
+# A reply that is already queued is returned however short the deadline, with
+# three strays ahead of it: they share the socket's queue on AGNOS, where the
+# Linux kernel never queues them at all. Everything goes over the kernel's 127/8
+# loopback, sent raw, so all four datagrams are waiting before the call. The first
+# poll finds it: a second one follows a 5 ms sleep, so the quickest of five rounds
+# takes less than that, on a busy host too.
+fn ag_udp_behind_strays() {
+    var buf[64];
+    var lo = taar_ipv4_parse("127.0.0.1");
+    var fd = taar_udp_open();
+    taar_udp_set_timeout_ms(fd, 1);
+    taar_udp_send(fd, lo, 40001, "hello", 5);        # records the peer; nobody listens there
+    var me = load64(&_taar_ag_udp_port + fd * 8);
+    var found = 0;
+    var best = 1000;
+    var round = 0;
+    while (round < 5) {
+        var i = 0;
+        while (i < 3) {
+            sys_udp_send(lo, (40002 << 16) | me, "stray", 5);
+            i = i + 1;
+        }
+        sys_udp_send(lo, (40001 << 16) | me, "the-reply", 9);
+        var t0 = sys_uptime_ms();
+        if (taar_udp_recv(fd, &buf, 64) == 9) { found = found + 1; }
+        var dt = sys_uptime_ms() - t0;
+        if (dt < best) { best = dt; }
+        round = round + 1;
+    }
+    _ag_eq(found, 5, "udp: a reply queued behind three strays is found within a 1 ms deadline");
+    _ag_within(best, 0, 5, "udp: ... by the first poll, before any sleep");
+    _ag_eq(taar_udp_recv(fd, &buf, 64), TAAR_ERR_TIMEOUT, "udp: ... and nothing else was queued");
     taar_udp_close(fd);
     return 0;
 }
@@ -273,8 +327,10 @@ fn ag_tcp_basic() {
     _ag_eq(taar_tcp_connect(fd, _AG_HOST, _AG_TCP_ECHO), 0, "tcp: connect to a listening peer");
     _ag_eq(taar_tcp_send(fd, "taar-tcp-echo", 0), 0, "tcp: an empty send is 0, not a timeout");
     var t0 = sys_uptime_ms();
-    _ag_eq(taar_tcp_recv(fd, "", 0), 0, "tcp: an empty recv is 0, as read(2) answers");
-    _ag_within(sys_uptime_ms() - t0, 0, 1000, "tcp: ... at once, not after the deadline");
+    var e = taar_tcp_recv(fd, "", 0);
+    var dt = sys_uptime_ms() - t0;          # before the serial console, which can be slow
+    _ag_eq(e, 0, "tcp: an empty recv is 0, as read(2) answers");
+    _ag_within(dt, 0, 1000, "tcp: ... at once, not after the deadline");
     _ag_eq(taar_tcp_send(fd, "taar-tcp-echo", 13), 13, "tcp: send");
     var buf[64];
     var got = 0;
@@ -307,6 +363,15 @@ fn ag_tcp_no_conn() {
     taar_tcp_close(fd);
     _ag_neg(taar_tcp_recv(fd, &buf, 16), "tcp: recv after close is an error, not EOF");
     _ag_neg(taar_tcp_send(fd, "x", 1), "tcp: send after close is an error");
+    # Closed by its kernel id, so taar still takes the socket for connected. The
+    # kernel's -1 for a connection that is not the program's is the one it gives
+    # at the end of a stream.
+    fd = taar_tcp_open();
+    taar_tcp_set_timeout_ms(fd, 3000);
+    taar_tcp_connect(fd, _AG_HOST, _AG_TCP_ECHO);
+    sys_sock_close(load64(&_taar_ag_tcp_conn + (fd - _TAAR_AG_TCP_FD_BASE) * 8));
+    _ag_eq(taar_tcp_recv(fd, &buf, 16), 0 - 1, "tcp: recv on a connection closed behind taar's back is an error too");
+    taar_tcp_close(fd);
     return 0;
 }
 
@@ -353,20 +418,161 @@ fn ag_tcp_send_deadline() {
     return 0;
 }
 
-# Connects that cannot complete fail, and are bounded by the kernel's own
-# connect window (sock_connect#47 carries ~8 s; taar does not shorten it).
+# Connects that cannot complete fail: a refusal at once and not as a timeout, a
+# peer that never answers at the socket's own deadline (sock_connect#47 with
+# SC_TIMED), as SO_SNDTIMEO makes Linux do. The kernel gives up by itself after
+# ~8 s, so a longer deadline, here the default 10 s, ends there and is not
+# TAAR_ERR_TIMEOUT: the caller's time had not run out.
 fn ag_tcp_connect_fail() {
     var fd = taar_tcp_open();
     var t0 = sys_uptime_ms();
-    _ag_neg(taar_tcp_connect(fd, _AG_HOST, _AG_TCP_REFUSE), "tcp: connect to a closed port fails");
-    _ag_within(sys_uptime_ms() - t0, 0, 15000, "tcp: ... within the kernel connect window");
+    var r = taar_tcp_connect(fd, _AG_HOST, _AG_TCP_REFUSE);
+    var dt = sys_uptime_ms() - t0;
+    _ag_eq(r, 0 - 1, "tcp: connect to a closed port is refused, not timed out");
+    _ag_within(dt, 0, 5000, "tcp: ... without waiting out the deadline");
+    # 0 = no deadline. To the kernel a 0 means "do not wait", so passing it on
+    # would hand back a connection that was never made.
+    taar_tcp_set_timeout_ms(fd, 0);
+    r = taar_tcp_connect(fd, _AG_HOST, _AG_TCP_REFUSE);
+    _ag_eq(r, 0 - 1, "tcp: ... nor with timeout 0, which still waits for the answer");
+    taar_tcp_close(fd);
+
+    fd = taar_tcp_open();
+    taar_tcp_set_timeout_ms(fd, 600);
+    t0 = sys_uptime_ms();
+    r = taar_tcp_connect(fd, _AG_HOST, _AG_TCP_HOLE);
+    dt = sys_uptime_ms() - t0;
+    _ag_eq(r, TAAR_ERR_TIMEOUT, "tcp: a connect past its deadline is TAAR_ERR_TIMEOUT");
+    _ag_within(dt, 600, 5000, "tcp: ... at the socket's 600 ms, not the kernel's ~8 s");
     taar_tcp_close(fd);
 
     fd = taar_tcp_open();
     t0 = sys_uptime_ms();
-    _ag_neg(taar_tcp_connect(fd, _AG_HOST, _AG_TCP_HOLE), "tcp: connect whose SYNs are dropped fails");
-    _ag_within(sys_uptime_ms() - t0, 0, 15000, "tcp: ... within the kernel connect window");
+    r = taar_tcp_connect(fd, _AG_HOST, _AG_TCP_HOLE);
+    dt = sys_uptime_ms() - t0;
+    _ag_eq(r, 0 - 1, "tcp: with a longer deadline the kernel gives up first");
+    _ag_within(dt, 7000, 9900, "tcp: ... after its own ~8 s");
     taar_tcp_close(fd);
+    return 0;
+}
+
+# Free fd slots, counted by filling the table with epoll instances and closing
+# them again. With `keep` 1 they stay open, and _ag_ep_drop closes them.
+var _ag_eps: i64[64];
+var _ag_epn = 0;
+fn _ag_free_fds(keep): i64 {
+    _ag_epn = 0;
+    while (_ag_epn < 64) {
+        var e = sys_epoll_create();
+        if (e < 0) { break; }
+        store64(&_ag_eps + _ag_epn * 8, e);
+        _ag_epn = _ag_epn + 1;
+    }
+    var n = _ag_epn;
+    if (keep == 0) { _ag_ep_drop(); }
+    return n;
+}
+fn _ag_ep_drop(): i64 {
+    while (_ag_epn > 0) {
+        _ag_epn = _ag_epn - 1;
+        sys_close(load64(&_ag_eps + _ag_epn * 8));
+    }
+    return 0;
+}
+# Fill the table but for one slot. Asking the kernel about a buffer takes two,
+# asking it about a connection one. _ag_ep_drop closes the rest.
+fn _ag_one_fd(): i64 {
+    _ag_free_fds(1);
+    _ag_epn = _ag_epn - 1;
+    return sys_close(load64(&_ag_eps + _ag_epn * 8));
+}
+
+# The end of a stream says how it ended. The kernel answers -1 for a clean close,
+# a reset and a buffer it will not write alike; through 0.9.1 all three read as
+# 0, so a body cut off by a reset looked complete.
+fn ag_tcp_end_of_stream() {
+    var buf[16];
+    var fds = _ag_free_fds(0);
+    var fd = taar_tcp_open();
+    taar_tcp_set_timeout_ms(fd, 3000);
+    taar_tcp_connect(fd, _AG_HOST, _AG_TCP_RESET);
+    taar_tcp_send(fd, "cut", 3);
+    _ag_eq(taar_tcp_recv(fd, &buf, 16), 4, "tcp: what a peer sent before it reset the connection is read");
+    _ag_eq(taar_tcp_recv(fd, &buf, 16), 0 - 104, "tcp: ... and the reset is -ECONNRESET, not the peer's close");
+    _ag_eq(taar_tcp_recv(fd, &buf, 16), 0 - 104, "tcp: ... on every later read too");
+    _ag_one_fd();
+    _ag_eq(taar_tcp_recv(fd, &buf, 16), 0 - 104, "tcp: ... and with a single fd slot free");
+    _ag_ep_drop();
+    taar_tcp_close(fd);
+
+    # A live connection and a buffer in the first 2 MB, where no program may write.
+    fd = taar_tcp_open();
+    taar_tcp_set_timeout_ms(fd, 3000);
+    taar_tcp_connect(fd, _AG_HOST, _AG_TCP_ECHO);
+    _ag_eq(taar_tcp_recv(fd, 4096, 16), 0 - 1, "tcp: a buffer the kernel refuses is an error, not EOF");
+    _ag_one_fd();
+    _ag_eq(taar_tcp_recv(fd, 4096, 16), 0 - 1, "tcp: ... and with a single fd slot free");
+    _ag_ep_drop();
+    _ag_eq(taar_tcp_send(fd, "kept", 4), 4, "tcp: ... and the connection lives on");
+    _ag_eq(taar_tcp_recv(fd, &buf, 16), 4, "tcp: ... to answer");
+    _ag_eq(taar_tcp_recv(fd, &buf, 16), 0, "tcp: a clean close is 0");
+    _ag_eq(taar_tcp_recv(fd, &buf, 16), 0, "tcp: ... on every later read too");
+    _ag_eq(_ag_free_fds(0), fds, "tcp: finding out took no fd for good");
+
+    # With every fd slot taken the question cannot be put. A clean close still
+    # reads as one rather than failing every reader of a stream to its end.
+    _ag_free_fds(1);
+    _ag_eq(taar_tcp_recv(fd, &buf, 16), 0, "tcp: a clean close is 0 with no fd slot free");
+    _ag_ep_drop();
+    taar_tcp_close(fd);
+    return 0;
+}
+
+# A refused buffer is an error after the peer's close too. The kernel's -1 for it
+# is then the same as for the end, and its epoll reports the close whether or not
+# everything has been read, so asking epoll alone answered 0 with the whole body
+# still unread. Over the kernel's 127/8 loopback, with this program at both ends,
+# so the close is known to have arrived before the first read.
+fn ag_tcp_refused_buffer() {
+    var buf[16];
+    var lid = sys_sock_listen(SOCK_LISTEN_LOOPBACK | 40011);
+    var fd = taar_tcp_open();
+    taar_tcp_set_timeout_ms(fd, 3000);
+    taar_tcp_connect(fd, taar_ipv4_parse("127.0.0.1"), 40011);
+    var peer = sys_sock_accept(lid);
+    sys_sock_send(peer, "whole", 5);
+    sys_sock_close(peer);
+    sys_sleep_ms(50);
+    _ag_eq(taar_tcp_recv(fd, 4096, 16), 0 - 1, "tcp: a refused buffer is an error after the peer's close too");
+    _ag_eq(taar_tcp_recv(fd, &buf, 0x40000000), 0 - 1, "tcp: ... as is one that runs past the program's memory");
+    _ag_eq(taar_tcp_recv(fd, &buf, 16), 5, "tcp: ... and leaves the body to be read");
+    _ag_eq(taar_tcp_recv(fd, 4096, 16), 0 - 1, "tcp: ... and an error at the end of the stream");
+    _ag_eq(taar_tcp_recv(fd, &buf, 16), 0, "tcp: ... where a good one reads 0");
+    taar_tcp_close(fd);
+    sys_sock_close(lid);
+    return 0;
+}
+
+# Kernel canary: once a reset follows the peer's close, the kernel no longer
+# knows of the close, so a stream that was complete reads as reset. Linux
+# answers 0. When this goes red the kernel remembers, and the row in ADR 0001 and
+# the roadmap item can go. Over the kernel's own 127/8 loopback, with this
+# program at both ends: QEMU's user network does not pass such a reset on.
+fn ag_tcp_close_then_reset() {
+    var buf[16];
+    var lid = sys_sock_listen(SOCK_LISTEN_LOOPBACK | 40010);
+    var fd = taar_tcp_open();
+    taar_tcp_set_timeout_ms(fd, 3000);
+    _ag_eq(taar_tcp_connect(fd, taar_ipv4_parse("127.0.0.1"), 40010), 0, "tcp: connect over loopback");
+    var peer = sys_sock_accept(lid);
+    sys_sock_send(peer, "whole", 5);
+    sys_sock_close(peer);
+    taar_tcp_send(fd, "more", 4);           # nobody reads it: answered with a reset
+    sys_sleep_ms(50);
+    _ag_eq(taar_tcp_recv(fd, &buf, 16), 5, "tcp: what came before a close and a reset is read");
+    _ag_eq(taar_tcp_recv(fd, &buf, 16), 0 - 104, "kernel: ... and then the reset hides the close");
+    taar_tcp_close(fd);
+    sys_sock_close(lid);
     return 0;
 }
 
@@ -474,8 +680,10 @@ fn ag_isolation() {
     taar_tcp_connect(s, _AG_HOST, _AG_TCP_SILENT);
     taar_resolve_ipv4("full.taar.test");
     var t0 = sys_uptime_ms();
-    _ag_eq(taar_tcp_recv(s, &buf, 32), TAAR_ERR_TIMEOUT, "iso: the consumer's recv still times out");
-    _ag_within(sys_uptime_ms() - t0, 250, 2000, "iso: ... at its own 300 ms, not the resolver's 5 s");
+    var n = taar_tcp_recv(s, &buf, 32);
+    var dt = sys_uptime_ms() - t0;
+    _ag_eq(n, TAAR_ERR_TIMEOUT, "iso: the consumer's recv still times out");
+    _ag_within(dt, 250, 2000, "iso: ... at its own 300 ms, not the resolver's 5 s");
     taar_tcp_close(s);
 
     # UDP: a reply that lands while a resolve runs is still the consumer's.
@@ -528,17 +736,22 @@ fn main() {
     _ag_puts("TAAR-AGNOS begin\n");
 
     ag_lease();
+    ag_clock();
     ag_udp_basic();
     ag_udp_deadline();
     ag_udp_forgeries_arrive();
     ag_udp_source_filter();
     ag_udp_fresh_peer();
-    ag_udp_one_slot();
+    ag_udp_queue();
+    ag_udp_behind_strays();
     ag_tcp_basic();
     ag_tcp_no_conn();
     ag_tcp_deadline();
     ag_tcp_send_deadline();
     ag_tcp_connect_fail();
+    ag_tcp_end_of_stream();
+    ag_tcp_refused_buffer();
+    ag_tcp_close_then_reset();
     ag_fd_guards();
     ag_tcp_table();
     ag_fresh_defaults();

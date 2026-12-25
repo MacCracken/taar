@@ -4,7 +4,7 @@
 # taar_resolve_ipv4 retries over TCP-53 when a reply sets the TC (truncated)
 # bit. No live resolver can be made to truncate on demand, so this stands up a
 # fake one on 127.0.0.53:53 that answers differently over UDP and TCP, and
-# asserts which answer taar came back with. The last case has the fake send a
+# asserts which answer taar came back with. One case has the fake send a
 # forged reply from the wrong port first, which the connected socket must drop.
 # tests/agnos/run.sh runs the same cases against the AGNOS backend.
 #
@@ -24,6 +24,10 @@
 # Every case runs under `timeout`, so a regression that hangs (the connect
 # case below) fails in seconds instead of stalling the run.
 #
+# programs/tcp-resolve-smoke.cyr, which asks over TCP without being told to by a
+# TC bit, is built from the checkout and run too: between 0.8.0 and 0.9.1 it did
+# not compile, and nothing noticed.
+#
 # Runs in CI as the `integration` job, which probes for `unshare -rn` first and
 # warns-and-skips if a runner forbids unprivileged user namespaces.
 set -u
@@ -40,9 +44,12 @@ else
         || { cat "$WORK/build.log"; echo "could not build programs/resolve-smoke.cyr"; exit 2; }
 fi
 [ -x "$BIN" ] || { echo "missing $BIN"; exit 2; }
+TCPBIN="$WORK/taar-tcp-resolve"
+(cd "$HERE/../.." && cyrius build programs/tcp-resolve-smoke.cyr "$TCPBIN") >"$WORK/build-tcp.log" 2>&1 \
+    || { cat "$WORK/build-tcp.log"; echo "could not build programs/tcp-resolve-smoke.cyr"; exit 2; }
 
 run() {
-    mode="$1"
+    mode="$1"; prog="${2:-$BIN}"
     # --pid --fork --kill-child: the case's shell is PID 1 of its own PID
     # namespace, so a timed-out case takes fake_dns.py down with it.
     timeout "$CASE_TIMEOUT" unshare -rn --pid --fork --kill-child bash -c "
@@ -51,7 +58,7 @@ run() {
         python3 '$HERE/fake_dns.py' '$mode' 3>'$WORK/ready.$mode' &
         srv=\$!
         for _ in \$(seq 1 50); do [ -s '$WORK/ready.$mode' ] && break; sleep 0.1; done
-        '$BIN'
+        '$prog'
         rc=\$?
         kill \$srv 2>/dev/null
         exit \$rc
@@ -60,8 +67,8 @@ run() {
 
 fail=0
 check() {
-    name="$1"; mode="$2"; want="$3"
-    got="$(run "$mode" 2>/dev/null)"
+    name="$1"; mode="$2"; want="$3"; prog="${4:-$BIN}"
+    got="$(run "$mode" "$prog" 2>/dev/null)"
     if [ "$got" = "$want" ]; then
         echo "  ok   $name (got $got)"
     else
@@ -78,6 +85,7 @@ check "TCP declares > client buffer: refused"    tc_huge   10.0.0.1
 check "TCP declares sub-header length: refused"  tc_runt   10.0.0.1
 check "TC=1 + TCP SYNs dropped: connect bounded" tc_blackhole 10.0.0.1
 check "UDP reply forged from wrong port: ignored" spoof     10.0.0.1
+check "asked over TCP directly: the TCP answer"  full      10.11.12.13 "$TCPBIN"
 
 [ $fail -eq 0 ] && echo "all cases passed" || echo "FAILURES"
 exit $fail

@@ -36,8 +36,11 @@ jobs:
           # checksum- and signature-verifies what it installs.
           CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
           echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSf "https://raw.githubusercontent.com/MacCracken/cyrius/${CYRIUS_VERSION}/scripts/install.sh" | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          # Download, then run: in `curl … | sh` a failed download is an empty
+          # script, which succeeds, and the next step finds no `cyrius`.
+          curl -sSf --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install.sh" \
+            "https://raw.githubusercontent.com/MacCracken/cyrius/${CYRIUS_VERSION}/scripts/install.sh"
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
       - name: Resolve deps
@@ -125,8 +128,9 @@ jobs:
         run: |
           set -e
           CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
-          curl -sSf "https://raw.githubusercontent.com/MacCracken/cyrius/${CYRIUS_VERSION}/scripts/install.sh" | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          curl -sSf --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install.sh" \
+            "https://raw.githubusercontent.com/MacCracken/cyrius/${CYRIUS_VERSION}/scripts/install.sh"
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
       - name: Install qemu-user (aarch64 emulation)
@@ -157,8 +161,9 @@ jobs:
         run: |
           set -e
           CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
-          curl -sSf "https://raw.githubusercontent.com/MacCracken/cyrius/${CYRIUS_VERSION}/scripts/install.sh" | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          curl -sSf --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install.sh" \
+            "https://raw.githubusercontent.com/MacCracken/cyrius/${CYRIUS_VERSION}/scripts/install.sh"
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
       - name: Allow unprivileged user namespaces
@@ -189,9 +194,9 @@ jobs:
         # when a reply sets TC, falling back when the retry fails, refusing a
         # TCP peer that lies about its framed length (a real stack-overflow
         # guard — without it the client writes 60000 bytes into a 2KB stack
-        # buffer), and bounding a TCP connect whose SYNs are dropped. The
-        # script builds its own resolve binary from the checkout, so it can
-        # never test a stale one.
+        # buffer), and bounding a TCP connect whose SYNs are dropped. Also
+        # runs programs/tcp-resolve-smoke.cyr. The script builds both programs
+        # from the checkout, so it can never test a stale one.
         if: steps.probe.outputs.ok == '1'
         run: tests/integration/tc_fallback.sh
 
@@ -199,8 +204,9 @@ jobs:
         # Nameserver failover (unreachable, silent, SERVFAIL, REFUSED,
         # unroutable, truncated-and-empty), NXDOMAIN as final, the
         # resolv.conf options timeout / attempts, the three-server limit, a
-        # fresh query ID per server, and a resolve surviving a stop/continue
-        # mid-wait (EINTR) on both the UDP and the TCP read. Several fake
+        # fresh query ID per server, a resolve surviving a stop/continue
+        # mid-wait (EINTR) on both the UDP and the TCP read, and one timeout per
+        # query whatever a server that never answers sends. Several fake
         # nameservers per case, each counting the queries it receives.
         if: steps.probe.outputs.ok == '1'
         run: tests/integration/resolver.sh
@@ -215,8 +221,9 @@ jobs:
         run: |
           set -e
           CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
-          curl -sSf "https://raw.githubusercontent.com/MacCracken/cyrius/${CYRIUS_VERSION}/scripts/install.sh" | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          curl -sSf --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install.sh" \
+            "https://raw.githubusercontent.com/MacCracken/cyrius/${CYRIUS_VERSION}/scripts/install.sh"
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
       - name: Install QEMU, OVMF and disk-image tools

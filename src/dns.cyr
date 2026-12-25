@@ -26,7 +26,9 @@ var _TAAR_DNS_RCODE_NXDOMAIN = 3;
 var _TAAR_DNS_TRY_NEXT      = 0 - 2;
 # Datagrams to examine before giving up on a matching reply. Stray, duplicate
 # and forged packets are discarded and the wait continues rather than aborting
-# the whole resolve — one unmatched packet used to be enough to kill it.
+# the whole resolve — one unmatched packet used to be enough to kill it. The
+# query's deadline is what bounds the time; this bounds the work, and ends the
+# wait where the clock cannot be read (a seccomp filter without clock_gettime).
 var _TAAR_DNS_MAX_REPLIES   = 8;
 # Scratch sizes. Query: 12 header + 255 max wire name + 4 qtype/qclass = 271.
 # Reply: 2048 covers the 512-byte classic UDP limit with EDNS headroom.
@@ -42,11 +44,10 @@ var _TAAR_DNS_RBUF_LEN      = 2048;
 # 0 (sock_send#48, after ~8 s without progress), and a cap of 64 let a stalled
 # peer hold the retry for ~8.5 min.
 var _TAAR_DNS_TCP_MAX_SPINS  = 1;
-# Reads allowed for one framed message. Each read may wait the full receive
-# timeout, so without a cap a peer dripping one byte at a time could hold a
-# 2 KB reply open for 2,048 timeouts (hours). A real reply needs a handful of
-# reads; 16 is generous. A true total deadline needs a monotonic clock the
-# consumers' stdlib does not carry (see roadmap).
+# Reads allowed for one framed message. A real reply needs a handful; 16 is
+# generous. The retry's deadline is what bounds the time (since 0.10.0): this
+# bounds the work a peer dripping one byte at a time can cause, and is the only
+# bound left where the clock cannot be read.
 var _TAAR_DNS_TCP_MAX_READS  = 16;
 var _TAAR_DNS_TCP_OUT_LEN    = 304;      # framed query: QBUF_LEN + 2-byte prefix + slack
 
@@ -608,12 +609,24 @@ fn _taar_dns_tcp_frame(qbuf, qlen, out): i64 {
     return qlen + 2;
 }
 
-# write(2) may accept fewer bytes than offered, so loop. A peer that keeps
-# accepting zero is bounded by _TAAR_DNS_TCP_MAX_SPINS. Bytes sent, or -1.
-fn _taar_dns_tcp_send_all(fd, buf, len): i64 {
+# Give the next wait on `fd` what is left until `deadline` (_taar_plat_now_ms
+# time). 0, or -1 when nothing is left or the timeout cannot be set: the caller
+# must not wait then, because a timeout of 0 would mean "for ever".
+fn _taar_dns_tcp_arm(fd, deadline): i64 {
+    var left = _taar_poll_left(_taar_plat_now_ms(), deadline);
+    if (left == 0) { return 0 - 1; }
+    if (taar_tcp_set_timeout_ms(fd, left) < 0) { return 0 - 1; }
+    return 0;
+}
+
+# A send may accept fewer bytes than offered, so loop, until `deadline` at the
+# latest. A peer that keeps accepting zero is bounded by
+# _TAAR_DNS_TCP_MAX_SPINS. Bytes sent, or -1.
+fn _taar_dns_tcp_send_all(fd, buf, len, deadline): i64 {
     var off = 0;
     var spins = 0;
     while (off < len) {
+        if (_taar_dns_tcp_arm(fd, deadline) < 0) { return 0 - 1; }
         var n = taar_tcp_send(fd, buf + off, len - off);
         if (n < 0) { return 0 - 1; }
         if (n == 0) {
@@ -627,16 +640,16 @@ fn _taar_dns_tcp_send_all(fd, buf, len): i64 {
     return off;
 }
 
-# Read exactly `want` bytes. Returns how many were actually read — a short
-# return means the peer closed (0), the deadline expired (TAAR_ERR_TIMEOUT),
-# the read failed, or the peer needed more than _TAAR_DNS_TCP_MAX_READS reads;
-# the caller treats every one as a failed retry. Always terminates: at most
-# _TAAR_DNS_TCP_MAX_READS reads, each bounded by the socket's receive timeout.
-fn _taar_dns_tcp_read_all(fd, buf, want): i64 {
+# Read exactly `want` bytes, all of them by `deadline`. Returns how many were
+# actually read — a short return means the peer closed, the deadline passed, the
+# read failed, or the peer needed more than _TAAR_DNS_TCP_MAX_READS reads; the
+# caller treats every one as a failed retry.
+fn _taar_dns_tcp_read_all(fd, buf, want, deadline): i64 {
     var off = 0;
     var reads = 0;
     while (off < want) {
         if (reads >= _TAAR_DNS_TCP_MAX_READS) { return off; }
+        if (_taar_dns_tcp_arm(fd, deadline) < 0) { return off; }
         reads = reads + 1;
         var n = taar_tcp_recv(fd, buf + off, want - off);
         if (n == TAAR_ERR_INTR) { continue; }   # a signal; counted, so still bounded
@@ -646,10 +659,14 @@ fn _taar_dns_tcp_read_all(fd, buf, want): i64 {
     return off;
 }
 
-# Re-ask `qbuf` over TCP-53 and land the reply body in `rbuf`, every wait
-# bounded by `timeout_ms`. Returns the message length (prefix excluded), or -1. A declared length larger than
-# `rmax` is refused outright rather than truncated — a half-read message
-# would parse as though it were whole.
+# Re-ask `qbuf` over TCP-53 and land the reply body in `rbuf`, all of it —
+# connect, send and reads together — within `timeout_ms` (> 0). Returns the
+# message length (prefix excluded), or -1. A declared length larger than `rmax`
+# is refused outright rather than truncated — a half-read message would parse
+# as though it were whole.
+#
+# Through 0.9.1 each wait had `timeout_ms` to itself, so a server that dripped
+# its reply a byte at a time held the retry for up to 18 of them.
 fn _taar_dns_query_tcp(ns, qbuf, qlen, rbuf, rmax, timeout_ms): i64 {
     var out[304];                       # _TAAR_DNS_TCP_OUT_LEN
     # _taar_dns_tcp_frame allows any qlen up to 0xFFFF — correct for the framing
@@ -660,22 +677,23 @@ fn _taar_dns_query_tcp(ns, qbuf, qlen, rbuf, rmax, timeout_ms): i64 {
     var framed = _taar_dns_tcp_frame(qbuf, qlen, &out);
     if (framed == 0) { return 0 - 1; }
 
+    var deadline = _taar_poll_deadline(_taar_plat_now_ms(), timeout_ms);
     var fd = taar_tcp_open();
     if (fd < 0) { return 0 - 1; }
-    # Fail closed: without its deadlines this socket's connect and reads could
-    # block indefinitely. (No test can make setsockopt fail on a fresh socket,
-    # so this guard is untested; it costs one compare.)
+    # Fail closed: without its deadline this socket's connect could block
+    # indefinitely. (No test can make setsockopt fail on a fresh socket, so this
+    # guard is untested; it costs one compare.)
     if (taar_tcp_set_timeout_ms(fd, timeout_ms) < 0) { taar_tcp_close(fd); return 0 - 1; }
     if (taar_tcp_connect(fd, ns, 53) < 0) { taar_tcp_close(fd); return 0 - 1; }
-    if (_taar_dns_tcp_send_all(fd, &out, framed) < 0) { taar_tcp_close(fd); return 0 - 1; }
+    if (_taar_dns_tcp_send_all(fd, &out, framed, deadline) < 0) { taar_tcp_close(fd); return 0 - 1; }
 
     var lb[2];
-    if (_taar_dns_tcp_read_all(fd, &lb, 2) != 2) { taar_tcp_close(fd); return 0 - 1; }
+    if (_taar_dns_tcp_read_all(fd, &lb, 2, deadline) != 2) { taar_tcp_close(fd); return 0 - 1; }
     var mlen = (load8(&lb) << 8) | load8(&lb + 1);
     if (mlen < _TAAR_DNS_HEADER_LEN) { taar_tcp_close(fd); return 0 - 1; }
     if (mlen > rmax) { taar_tcp_close(fd); return 0 - 1; }
 
-    var got = _taar_dns_tcp_read_all(fd, rbuf, mlen);
+    var got = _taar_dns_tcp_read_all(fd, rbuf, mlen, deadline);
     taar_tcp_close(fd);
     if (got != mlen) { return 0 - 1; }
     return mlen;
@@ -700,7 +718,8 @@ fn _taar_dns_reply_ok(qbuf, qlen, buf, len, id): i64 {
 }
 
 # Ask nameserver `ns` the query in `qbuf` (its ID is stamped here, fresh for
-# every server asked), waiting up to `timeout_ms` per receive. Returns:
+# every server asked), waiting up to `timeout_ms` (> 0) for a matching reply,
+# and as long again for the TCP retry if that reply is truncated. Returns:
 #   >= 0                the address
 #   -1                  a final "no address": NXDOMAIN, NOERROR with no A
 #                       record, or a local failure no other server can fix
@@ -716,18 +735,16 @@ fn _taar_dns_reply_ok(qbuf, qlen, buf, len, id): i64 {
 # not from the nameserver we sent to is dropped before that: by the Linux
 # kernel, because taar_udp_send connects the socket, and on AGNOS by
 # taar_udp_recv itself. Non-matching datagrams are skipped and the wait
-# resumes, up to _TAAR_DNS_MAX_REPLIES — a receive a signal interrupted
-# (TAAR_ERR_INTR: Linux does not restart a recv with SO_RCVTIMEO set) counts
-# as one of them, so a signal no longer ends the resolve.
+# resumes for the time that is left, up to _TAAR_DNS_MAX_REPLIES — a receive a
+# signal interrupted (TAAR_ERR_INTR: Linux does not restart a recv with
+# SO_RCVTIMEO set) counts as one of them, so a signal does not end the resolve.
 #
-# Tradeoff: the worst-case wait per server becomes _TAAR_DNS_MAX_REPLIES × the
-# timeout instead of a single one, if something can land a non-matching
-# datagram just before each expiry. Doing that takes datagrams forged with the
-# nameserver's address and port, which an off-path sender can do blind — but
-# it only delays the resolve; none of them is accepted without the right ID
-# and question. A spoofed ICMP port-unreachable can end the wait early (the
-# connected socket reports -ECONNREFUSED); the result is the next server,
-# never a wrong answer.
+# Datagrams forged with the nameserver's address and port, which an off-path
+# sender can do blind, can use up that count and end the wait early; so can a
+# spoofed ICMP port-unreachable (the connected socket reports -ECONNREFUSED).
+# The result is the next server, never a wrong answer: none is accepted without
+# the right ID and question. Nor can they prolong the wait: through 0.9.1 each
+# one started the timeout afresh, up to eight times.
 fn _taar_dns_ask(ns, qbuf, qlen, timeout_ms): i64 {
     # Fail closed on an entropy failure: a guessable query ID is worse than
     # not resolving.
@@ -737,18 +754,20 @@ fn _taar_dns_ask(ns, qbuf, qlen, timeout_ms): i64 {
 
     var fd = taar_udp_open();
     if (fd < 0) { return 0 - 1; }
-    # Fail closed: without SO_RCVTIMEO the receive below could block forever.
-    # (Untested for the same reason as the TCP twin in _taar_dns_query_tcp.)
-    if (taar_udp_set_timeout_ms(fd, timeout_ms) < 0) { taar_udp_close(fd); return 0 - 1; }
-
     var sent = taar_udp_send(fd, ns, 53, qbuf, qlen);
     if (sent < 0) { taar_udp_close(fd); return _TAAR_DNS_TRY_NEXT; }
 
     var rbuf[2048];
     var rn = 0 - 1;
     var tries = 0;
+    var deadline = _taar_poll_deadline(_taar_plat_now_ms(), timeout_ms);
     while (tries < _TAAR_DNS_MAX_REPLIES) {
         tries = tries + 1;
+        var left = _taar_poll_left(_taar_plat_now_ms(), deadline);
+        if (left == 0) { break; }
+        # Fail closed: without SO_RCVTIMEO the receive below could block forever.
+        # (Untested for the same reason as the TCP twin in _taar_dns_query_tcp.)
+        if (taar_udp_set_timeout_ms(fd, left) < 0) { taar_udp_close(fd); return 0 - 1; }
         var n = taar_udp_recv(fd, &rbuf, _TAAR_DNS_RBUF_LEN);
         if (n == TAAR_ERR_INTR) { continue; }
         if (n < 0) { break; }                                          # timeout / error
@@ -793,13 +812,15 @@ fn _taar_dns_ask(ns, qbuf, qlen, timeout_ms): i64 {
 #
 # Up to three nameservers, in resolv.conf order, are asked in turn, for
 # `options attempts:` rounds (default 2), each query waiting up to
-# `options timeout:` seconds per receive (default 5) — the stub-resolver
-# behaviour of glibc and musl. NXDOMAIN and a NOERROR answer are final; a
-# server that does not answer, or answers SERVFAIL / REFUSED / NOTIMP /
-# FORMERR, hands over to the next. Two differences from glibc: the timeout
-# stays fixed across rounds (glibc doubles it per round), and RES_OPTIONS in
-# the environment is not read. The acceptance rules for a reply are
-# _taar_dns_ask's.
+# `options timeout:` seconds (default 5) — the stub-resolver behaviour of glibc
+# and musl — and a TCP retry after a truncated reply up to as long again. So a
+# resolve waits at most servers × attempts × 2 × timeout, whatever the servers
+# send: 20 s with one server and the defaults, 60 s with three. NXDOMAIN and a
+# NOERROR answer are final; a server that does not answer, or answers SERVFAIL /
+# REFUSED / NOTIMP / FORMERR, hands over to the next. Two differences from
+# glibc: the timeout stays fixed across rounds (glibc doubles it per round), and
+# RES_OPTIONS in the environment is not read. The acceptance rules for a reply
+# are _taar_dns_ask's.
 fn taar_resolve_ipv4(host): i64 {
     if (host == 0) { return 0 - 1; }
     if (load8(host) == 0) { return 0 - 1; }

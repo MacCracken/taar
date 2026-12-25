@@ -1,6 +1,6 @@
 # 0002 — The public surface for 1.0: one prefix, matching names, named errors
 
-**Status**: Accepted
+**Status**: Accepted — amended by [0003](0003-a-wait-ends-at-its-deadline.md) (0.10.0): an AGNOS connect deadline is `TAAR_ERR_TIMEOUT` too. Since 0.10.0 the deprecated constants warn like the functions (cyrius 6.7.20 marks a `var`)
 **Date**: 2026-11-09
 **Amends**: [0001](0001-one-socket-and-resolver-contract.md) — its per-call table and rules use the names below.
 

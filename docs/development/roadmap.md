@@ -14,72 +14,29 @@ which `yo` and `dig` shipped byte-identical. Nothing in the backlog is built
 until its trigger actually fires; a plausible future need is not a trigger.
 Hardening of what already ships is not growth and does not wait on a consumer.
 
-## 0.7.x — AGNOS parity
+## AGNOS parity
 
-Since 0.7.0 the AGNOS arm executes: `tests/agnos/run.sh` boots a pinned agnos
-kernel under QEMU and runs `tests/agnos/selftest.cyr` against it, in CI. What
-remains is where the AGNOS arm still differs from the Linux one. Each item
-waits on an upstream change, all filed: cyrius stdlib wrappers for ABI agnos
-already ships, and two agnos issues (epoll lifetime, UDP queueing).
+`tests/agnos/run.sh` boots a pinned agnos kernel under QEMU and runs
+`tests/agnos/selftest.cyr` against it, in CI. One difference between the arms is
+left that taar did not choose; the accepted ones are in
+[ADR 0001](../adr/0001-one-socket-and-resolver-contract.md)'s table.
 
-- **AGNOS EOF vs reset.** `sock_recv#49` answers -1 for a clean EOF *and* for
-  a reset / dead conn, so `taar_tcp_recv` reports both as 0 ("peer closed")
-  where Linux returns -ECONNRESET; a consumer reading to EOF can take a
-  mid-body reset for a complete response. The kernel already tells them apart
-  elsewhere: since agnos 1.57.17, `epoll_wait#21` on `EP_TCP | conn` reports
-  `EPOLLIN | EPOLLERR | EPOLLHUP` for a conn that died (RST or retransmit
-  exhaustion) and `EPOLLRDHUP` for the peer's FIN. So when #49 says -1, taar
-  can ask the conn's readiness and return `_TAAR_ERR_RESET` (or -ECONNRESET)
-  for the first. *Waits on:*
-  - cyrius's agnos peer for the `epoll_ctl` op-3 target and the `EP_TCP` /
-    `EPOLL*` constants — cyrius issue
-    `2026-11-04-agnos-epoll-timeout-epollout-tcp-ids-peer.md`, open. (Issuing
-    the 4-argument calls with taar's own constants would work, but CLAUDE.md's
-    rule is the stdlib wrapper.)
-  - agnos freeing epoll instances — filed as agnos issue
-    `2026-11-09-an-epoll-instance-is-never-freed-so-short-lived-ones-run-the-heap-dry.md`.
-    Today an instance's watch list is never freed (1.69 M create/close pairs
-    exhaust the kernel heap in 18 s), so taar could only use one process-wide
-    instance, which is shared state 0.7.1 just removed. The issue also asks for
-    the narrower fix: a distinct `sock_recv#49` answer for a dead connection,
-    which would need no epoll at all.
-- **AGNOS connect deadline.** taar's AGNOS connect is bounded by the kernel's
-  ~8 s whatever `taar_tcp_set_timeout_ms` asked for (Linux honours it), and the
-  harness pins that ~8 s. agnos 1.57.18 added the deadline: `SC_TIMED` (bit 32
-  of `sock_connect#47`'s src_port) makes a4 the timeout in ms, measured once
-  from entry. *Waits on:* cyrius's `sys_sock_connect` peer for it — cyrius issue
-  `2026-11-08-agnos-fd-wait-ready-and-sock-connect-deadline.md`, open.
-- **AGNOS UDP keeps one datagram.** A listener holds one unread datagram and
-  the next arrival overwrites it (`net_handle_udp`), so a stray datagram
-  landing after the real DNS reply, before taar's next 5 ms poll, evicts the
-  reply and the resolve times out. Never a wrong answer — the source filter
-  still applies — but a cheap way to fail a resolve. The harness has a canary
-  that goes red when this changes. *Waits on:* the kernel queueing datagrams —
-  filed as agnos `docs/development/issues/2026-11-09-a-udp-listener-keeps-one-datagram-so-a-stray-one-evicts-the-reply.md`.
+- **A reset that follows the peer's close.** When the peer has closed and the
+  caller goes on sending, the peer answers with a reset, and agnos then forgets
+  the close: if its end had not been read yet, `taar_tcp_recv` says -ECONNRESET
+  where Linux says 0. Erring that way is safe (a complete stream reads as cut
+  off, not the reverse). It takes a caller that sends after its peer has closed, as
+  an HTTP client can when the server answers before the upload is done.
+  *Waits on:* agnos keeping `EPOLLRDHUP` set on a dead connection whose peer had
+  closed; `_taar_stream_end` already puts the close first, and the harness has a
+  canary that goes red when the kernel does.
 
-## 0.8.x — stub-resolver completeness
+## Stub-resolver completeness
 
-`taar_resolve_ipv4` against what glibc and musl stubs do. All of these are
-testable on Linux with the unit suite and `tests/integration/` (0.8.0 added
-`resolver.sh`, with several fake nameservers per case). 0.8.0 shipped
-nameserver failover with `options timeout:` / `attempts:` and the EINTR retry;
-0.8.1, answer owner-name validation along the CNAME chain and the OPCODE check;
-0.8.2, the three behaviour decisions (127.0.0.1 when nothing is configured, a
-case-insensitive question echo, leading zeros refused). What is left here is a
-deadline that waits on a clock, and two low-value or trigger-gated items.
-- **A total resolve deadline.** Waits are bounded per call today, and 0.8.0's
-  failover multiplies them: per server, 8 UDP receives × the timeout, then a
-  TCP retry of 16 reads × the timeout plus its connect, for each of up to three
-  servers, for each of `attempts` rounds. The common cases are short (a dead
-  server fails in milliseconds, a silent one at one timeout); the bound is the
-  long tail. One deadline per resolve needs a monotonic clock, and the only
-  portable one is `chrono`'s `clock_now_ns`. dig and whirl carry `chrono`; yo
-  does not, so taar may not depend on it yet (CLAUDE.md). *Waits on* whichever
-  lands first:
-  - yo adopting `chrono` (yo roadmap 0.8.x, "The monotonic clock from
-    `chrono`"), after which every consumer carries it;
-  - a clock in the `syscalls` leaf (cyrius issue
-    `2026-11-09-syscalls-has-no-monotonic-clock.md`).
+`taar_resolve_ipv4` against what glibc and musl stubs do, testable on Linux with
+the unit suite and `tests/integration/`. What is left is low-value or
+trigger-gated.
+
 - **Detect oversize datagrams.** A UDP reply over 2 KB is cut silently (no
   `MSG_TRUNC`) and parsed as if whole. Memory-safe; compliant servers stay under
   512 bytes because taar sends no EDNS OPT. *Ready, low value.*
@@ -88,25 +45,18 @@ deadline that waits on a clock, and two low-value or trigger-gated items.
   musl try short names against the search list. *Waits on:* a consumer that
   resolves short names (none does: whirl takes hosts from URLs, dig is
   explicit).
-## 0.9.x — surface freeze
-
-0.9.0 wrote the contract: [ADR 0001](../adr/0001-one-socket-and-resolver-contract.md).
-Its "where the targets differ" table is the 0.7.x list above, kept in step.
-
-0.9.1 settled the names: [ADR 0002](../adr/0002-the-public-surface-for-1-0.md).
-Every public name carries `taar_` / `TAAR_`, and the old names are
-`#deprecated` aliases until 1.0.0 removes them. Nothing in 0.9.x is open.
 
 ## 1.0.0 — criteria
 
 - Every planned consumer (`yo`, `dig`, `whirl`, + traceroute if it lands) on
   taar with no in-tree duplication — see *Consumer migration*.
 - Every module's AGNOS backend **executed**, not merely compiled — true on
-  x86_64 since 0.7.0. aarch64 AGNOS compiles but agnos does not yet boot there
-  (its 1.6x port); executed coverage follows that boot.
-- The 0.7.x parity items closed, or each written into the contract ADR as a
-  documented target difference.
-- Frozen public surface + the contract ADR (0.9.x): done, ADRs 0001 and 0002.
+  x86_64 since 0.7.0. On aarch64 it can't even be compiled yet. *Waits on:*
+  cyrius having an aarch64 AGNOS target (6.7.24 refuses `--aarch64` with
+  `--agnos`), and agnos booting there (its 1.6x port).
+- The AGNOS parity items closed, or each written into the contract ADR as a
+  documented target difference: true since 0.10.0.
+- Frozen public surface + the contract ADR: done, ADRs 0001 to 0003.
 - **The deprecated aliases removed** (ADR 0002's table): the deprecated blocks
   at the end of `src/ipv4.cyr` and `src/socket.cyr`, the `_TAAR_ERR_*` and
   `IPV4_PARSE_FAIL` constants, and the `deprecated-names` test group.
@@ -128,17 +78,17 @@ Grown only when the named trigger fires.
 
 Consumer-repo work, handled there; listed so taar's 1.0 criteria are visible.
 
-- **Rename for 0.9.1 / 1.0.0** (ADR 0002). Each old name warns at its call
-  site from 0.9.1 and is gone at 1.0.0:
+- **cyrius 6.7.22 or later** — taar 0.10.0 calls `syscalls` wrappers that
+  release added, so the pin moves with the taar tag or before it.
+- **Rename for 0.9.1 / 1.0.0** (ADR 0002). Each old name warns where it is used
+  and is gone at 1.0.0:
   `ipv4_parse` → `taar_ipv4_parse`, `ipv4_format_to_buf` →
   `taar_ipv4_format_to_buf`, `IPV4_PARSE_FAIL` → `TAAR_IPV4_PARSE_FAIL` (yo,
-  dig); `taar_sock_close` → `taar_tcp_close` (whirl, dig). The constants cannot
-  warn, because cyrius has no `#deprecated` for a `var` (proposed:
-  `cyrius/docs/development/proposals/2026-11-09-deprecated-constants.md`), so
-  grep for them. dig can also drop its
+  dig); `taar_sock_close` → `taar_tcp_close` (whirl, dig). The constants warn too
+  since 0.10.0. dig can also drop its
   mirrored `TCP_EINPROGRESS` (-115) and `PLATFORM_ERR_TIMEOUT` (-11) for taar's
-  `TAAR_ERR_TIMEOUT`, which a Linux connect timeout now returns.
-- **Bump to 0.9.1** — matters to all three. `yo` and `dig` parse user-typed
+  `TAAR_ERR_TIMEOUT`, which a connect timeout returns on both targets.
+- **Bump to 0.10.0** — matters to all three. `yo` and `dig` parse user-typed
   addresses (and dig its resolv.conf) with `ipv4_parse`, which since 0.8.2
   refuses a leading zero: `010.1.1.1` is no longer read as 10.1.1.1. Neither
   tool's tests rely on the old reading. And to `whirl`, the one consumer of
@@ -151,7 +101,9 @@ Consumer-repo work, handled there; listed so taar's 1.0 criteria are visible.
   CNAME chain (0.8.1); with no resolver configured on Linux it asks 127.0.0.1
   rather than 8.8.8.8, and a resolver that echoes the name in another case
   works (0.8.2). On Linux a send to a server that has gone no longer kills it
-  with SIGPIPE (0.9.0).
+  with SIGPIPE (0.9.0). On AGNOS its connect takes the deadline it sets, and a
+  body cut off by a reset is an error rather than the end of the body; on both
+  targets a lookup has a bound (0.10.0).
 - **`dig`'s UDP transport onto `taar_udp_*`.** dig's DNS-over-TCP already runs
   on `taar_tcp_*` (its `src/tcp.cyr`). Its connect-then-write UDP transport
   still duplicates `taar_udp_send`'s RFC 5452 reasoning, and dig held it back

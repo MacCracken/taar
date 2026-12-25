@@ -8,8 +8,9 @@
 #   cyrius build programs/tcp-resolve-smoke.cyr build/taar-tcp-resolve
 #   ./build/taar-tcp-resolve         # -> e.g. 93.184.216.34
 #
-# Exit 0 + an IP printed = DNS over TCP works on this host. Not a CI job:
-# like resolve-smoke it needs a live resolver.
+# Exit 0 + an IP printed = DNS over TCP works on this host. CI runs it against
+# the fake resolver (tests/integration/tc_fallback.sh); a live run needs a live
+# resolver, like resolve-smoke.
 
 include "src/main.cyr"
 
@@ -21,15 +22,16 @@ fn main() {
 
     var id = _taar_plat_random_u16();
     if (id < 0) { return 1; }
-    var ns = _taar_resolv_discover();
-    if (ns <= 0) { return 1; }
+    var cfg[48];
+    if (_taar_resolv_discover(&cfg) <= 0) { return 1; }
+    var ns = load64(&cfg);         # the first nameserver
 
     var qbuf[300];
     var qlen = _taar_dns_build_query(&qbuf, id, host);
     if (qlen <= 0) { return 1; }
 
     var rbuf[2048];
-    var rn = _taar_dns_query_tcp(ns, &qbuf, qlen, &rbuf, 2048);
+    var rn = _taar_dns_query_tcp(ns, &qbuf, qlen, &rbuf, 2048, load64(&cfg + _TAAR_RESOLV_CFG_TIMEOUT));
     if (rn < 0) { return 2; }
     if (_taar_dns_reply_ok(&qbuf, qlen, &rbuf, rn, id) != 1) { return 3; }
     if (_taar_dns_hdr_rcode(&rbuf) != 0) { return 4; }

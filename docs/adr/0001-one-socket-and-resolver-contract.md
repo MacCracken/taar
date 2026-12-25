@@ -1,6 +1,6 @@
 # 0001 — One socket and resolver contract across the Linux and AGNOS backends
 
-**Status**: Accepted — names amended by [0002](0002-the-public-surface-for-1-0.md) (0.9.1)
+**Status**: Accepted — names amended by [0002](0002-the-public-surface-for-1-0.md) (0.9.1); the AGNOS connect deadline, the end of an AGNOS stream and the bound on a resolve by [0003](0003-a-wait-ends-at-its-deadline.md) (0.10.0)
 **Date**: 2026-11-09
 
 ## Context
@@ -54,8 +54,9 @@ clause, and a change to the contract supersedes this ADR rather than editing it.
 
 - **Returns.** A count is `> 0`, and `0` has one stated meaning per call. Any
   negative value is an error, and a caller may test for only these:
-  - **`TAAR_ERR_TIMEOUT` (-11):** a receive or send deadline expired, on both
-    targets, or a Linux connect deadline (0.9.1, ADR 0002).
+  - **`TAAR_ERR_TIMEOUT` (-11):** a receive, send or connect deadline expired.
+    The connect joined at 0.9.1 on Linux (ADR 0002) and at 0.10.0 on AGNOS
+    (ADR 0003).
   - **`TAAR_ERR_INTR` (-4):** a signal interrupted a receive. This happens on
     Linux only; the AGNOS waits are polls and never return it.
   - **anything else `< 0`:** an error whose value is target-specific. Linux
@@ -63,8 +64,8 @@ clause, and a change to the contract supersedes this ADR rather than editing it.
     values.
 - **Timeouts.** Each socket has its own timeout, in milliseconds.
   - `0` means no deadline, and a negative value is refused.
-  - Both targets bound the receive and the send with it. A Linux connect is bound
-    too; an AGNOS connect is not (see the differences table).
+  - Both targets bound the connect, the receive and the send with it. AGNOS also
+    has a bound of its own on a connect (see the differences table).
   - **The default is not part of the contract.** Linux starts with no deadline
     and AGNOS with 10 s. A caller that wants a bound sets one, and a caller that
     wants none sets `0`.
@@ -97,20 +98,23 @@ clause, and a change to the contract supersedes this ADR rather than editing it.
 | `taar_udp_recv(fd, buf, max)` | bytes `> 0`, `TAAR_ERR_TIMEOUT`, `TAAR_ERR_INTR` (Linux), or `< 0` | Returns only datagrams from the peer of this socket's last send. A longer datagram is cut to `max`. `max` must be `> 0`. |
 | `taar_udp_close(fd)` | 0, or `< 0` | AGNOS also refuses a listener that taar did not open. |
 | `taar_tcp_open()` | fd, or `< 0` | AGNOS refuses a ninth open socket. |
-| `taar_tcp_set_timeout_ms(fd, ms)` | 0, or `< 0` | As for UDP. Set it before connecting, so the connect is bound where the target can bind it. |
-| `taar_tcp_connect(fd, addr, port)` | 0, `TAAR_ERR_TIMEOUT` (Linux: the deadline passed), or `< 0` | A second connect on a connected socket is an error (Linux: -EISCONN). |
+| `taar_tcp_set_timeout_ms(fd, ms)` | 0, or `< 0` | As for UDP. Set it before connecting, so the connect is bound too. |
+| `taar_tcp_connect(fd, addr, port)` | 0, `TAAR_ERR_TIMEOUT` (the deadline passed), or `< 0` | A second connect on a connected socket is an error (Linux: -EISCONN). |
 | `taar_tcp_send(fd, buf, n)` | bytes `> 0` (possibly fewer than `n`, so loop), `0` for `n == 0` on a live connection, `TAAR_ERR_TIMEOUT` when nothing could be sent by the deadline, or `< 0` | Never raises SIGPIPE. A peer that has gone is `< 0` (Linux: -EPIPE, even for an empty send). |
-| `taar_tcp_recv(fd, buf, max)` | bytes `> 0`, `0` (the peer closed, or `max == 0`), `TAAR_ERR_TIMEOUT`, `TAAR_ERR_INTR` (Linux), or `< 0` | `0` never means "timed out" or "no connection". |
+| `taar_tcp_recv(fd, buf, max)` | bytes `> 0`, `0` (the peer closed, or `max == 0`), `TAAR_ERR_TIMEOUT`, `TAAR_ERR_INTR` (Linux), or `< 0` | `0` never means "timed out" or "no connection". A connection that was reset is `< 0`, so a reader to EOF does not take a part for the whole; the table below says when AGNOS cannot tell. |
 | `taar_tcp_close(fd)` | 0, or `< 0` | A second close is an error. |
-| `taar_resolve_ipv4(host)` | the packed address (`0` is 0.0.0.0, so test `< 0`), or -1 | A literal returns at once. Otherwise up to three nameservers, `options timeout:` / `attempts:`, NXDOMAIN final, the reply-acceptance and owner-name rules, and the TCP retry on TC. The rules are `src/dns.cyr`'s and identical on both targets; only discovery differs (below). |
+| `taar_resolve_ipv4(host)` | the packed address (`0` is 0.0.0.0, so test `< 0`), or -1 | A literal returns at once. Otherwise up to three nameservers, `options timeout:` / `attempts:`, NXDOMAIN final, the reply-acceptance and owner-name rules, and the TCP retry on TC. It waits at most `timeout` for each query and as long again for that query's TCP retry, whatever the servers send, so 2 × `timeout` × `attempts` × servers in all. The rules are `src/dns.cyr`'s and identical on both targets; only discovery differs (below). |
 
 ### Where the targets differ
 
 | Area | Linux | AGNOS | Standing |
 |---|---|---|---|
-| Connect deadline | bound by the socket's timeout (`SO_SNDTIMEO`); expiry is `TAAR_ERR_TIMEOUT` | the kernel's ~8 s, whatever was set | Open. agnos 1.57.18 has `SC_TIMED`; this waits on cyrius's `sys_sock_connect` peer (cyrius issue 2026-11-08). |
-| Reset vs clean close | reset is -ECONNRESET | both read as `0` | Open. Waits on cyrius's epoll peer (issue 2026-11-04) and on agnos freeing epoll instances (agnos issue 2026-11-09). |
-| Unread UDP datagrams | queued, up to `SO_RCVBUF` | one per listener; a later arrival overwrites it | Open. agnos issue 2026-11-09. Costs a slow or failed resolve, never a wrong answer. |
+| Connect deadline | the socket's timeout (`SO_SNDTIMEO`); with none, the kernel's SYN retries run out | the socket's timeout, but never more than the kernel's ~8 s, which ends a longer or unbounded connect with -1 | Closed in 0.10.0 up to ~8 s; the rest is accepted. Before agnos 1.57.18 the kernel's ~8 s applies whatever was set. |
+| Reset vs clean close | a reset is -ECONNRESET, once | -ECONNRESET, on every later read | Closed in 0.10.0. |
+| A close, then a reset before its end was read | `0`: the stream was complete | -ECONNRESET | Open, and rare: it takes a caller that keeps sending after its peer closed. The kernel forgets the FIN when the reset comes. |
+| A buffer the caller may not write | -EFAULT while there is something to read, `0` at the end of the stream | -1 at both | Accepted: a mistake in the caller. |
+| Asking how a stream ended | — | takes two free fd slots for the length of the call. With one, a refused buffer reads as `0` if the peer has closed; with none, it always does, and so do a reset and a connection closed without `taar_tcp_close`. Before agnos 1.57.18 those two always read as `0`, and a refused buffer does with fewer than two slots. | Accepted. |
+| Unread UDP datagrams | queued, up to `SO_RCVBUF`; other senders' are not queued at all | four per listener, other senders' included; a fifth is dropped (before agnos 1.57.20, one, and a later arrival overwrote it) | Accepted since 0.10.0. A flood of strays can cost a slow or failed resolve, never a wrong answer. |
 | Largest UDP datagram | 64 KB (the buffer bounds the read) | 1016 bytes (the kernel's cap) | Accepted. DNS without EDNS stays under 512 bytes. |
 | UDP receive before any send | the socket has no local port yet | bound at open, so any sender is accepted | Unspecified: send first. |
 | Default timeout | none | 10 s | Unspecified (see Rules). |
@@ -126,8 +130,8 @@ clause, and a change to the contract supersedes this ADR rather than editing it.
   and `tests/integration/resolver.sh`.
 - **The AGNOS arm:** `tests/agnos/selftest.cyr`, booted on the pinned agnos
   release by `tests/agnos/run.sh`. Its check names map one to one onto the rules
-  above: `lease:` / `udp:` / `tcp:` / `fd:` / `iso:` / `dns:`, and `kernel:` for
-  the canaries of the kernel behaviour behind the open differences.
+  above: `lease:` / `clock:` / `udp:` / `tcp:` / `fd:` / `iso:` / `dns:`, and `kernel:` for
+  the canaries of the kernel behaviour behind the differences.
 - **Mutation:** every guard behind a clause is mutation-checked, per CLAUDE.md.
 - **The SIGPIPE clause:** enforced since 0.9.0, when the Linux `taar_tcp_send`
   moved to `sendto(…, MSG_NOSIGNAL)` and the `socket-send-timeout` group gained
@@ -148,7 +152,7 @@ clause, and a change to the contract supersedes this ADR rather than editing it.
     consumers may not lean on them, even where both targets happen to agree
     today.
 - **Neutral.**
-  - The open rows are the 0.7.x roadmap.
+  - The open rows are the roadmap's *AGNOS parity* section.
   - The public-surface review (0.9.x) reads this ADR to decide what to rename
     or deprecate before 1.0.
 

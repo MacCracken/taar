@@ -4,28 +4,111 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-24
+
+The three differences between the targets that 0.9.1 left open are closed or
+accepted, and a resolve has a bound. No public function is added, removed or
+renamed. It is a minor release because three answers change, listed under
+*Changed*, and decided in [ADR 0003](docs/adr/0003-a-wait-ends-at-its-deadline.md).
+
+**A consumer needs cyrius 6.7.22 or later**, which added the `syscalls` wrappers
+used here (`sys_clock_gettime`, `sys_sock_connect_dl`, `sys_epoll_set`, the timed
+`sys_epoll_wait`). The bundle still needs only the leaves `syscalls` and `fmt`.
+
+### Changed
+
+- **AGNOS: `taar_tcp_connect` takes the socket's timeout** and returns
+  `TAAR_ERR_TIMEOUT` when it passes, as on Linux. Through 0.9.1 it took the
+  kernel's ~8 s whatever `taar_tcp_set_timeout_ms` had asked for, and answered
+  -1. The kernel still ends a connect by itself after ~8 s, so a longer timeout,
+  or none, ends there with -1. A refused connect is -1, as before.
+- **AGNOS: `taar_tcp_recv` tells a reset from a close.** A connection that was
+  reset or died is -104 (-ECONNRESET), where it read as 0, "the peer closed": a
+  caller reading to the end of the stream could take part of a body for all of
+  it. A read the kernel refuses is -1, where it read as 0 too: the buffer is not
+  the program's, or the connection was closed without `taar_tcp_close`. A clean
+  close is still 0. The kernel is asked for the reason when a read fails, which
+  takes two free fd slots for the length of the call. With one, a buffer refused
+  after the peer closed still reads as 0. With none, all of these do, and on agnos
+  before 1.57.18 all but a refused buffer do.
+- **A resolve waits at most 2 × `timeout` × `attempts` × servers**: 20 s with the
+  defaults and one server, 60 s with three. Each query has one `timeout` in all,
+  and its TCP retry after a truncated reply has one more for the connect, the send
+  and the reads together. Through 0.9.1 every datagram and every read started the
+  timeout afresh, up to eight datagrams and eighteen reads per query. Measured on
+  Linux with `timeout:1`:
+
+  | The server | 0.9.1 | 0.10.0 |
+  |---|---|---|
+  | sends a wrong-ID reply every 0.4 s | 3.2 s | 1.0 s |
+  | drips its TCP reply, a byte every 0.4 s | 7.2 s | 1.0 s |
+
+  A TCP server that answers, but takes more than one `timeout` over connect and
+  reply together, now loses to the truncated UDP answer.
+  Where the kernel refuses `clock_gettime` (a strict seccomp filter) the waits are
+  what they were in 0.9.1.
+- **The three deprecated constants warn where they are read**:
+  `IPV4_PARSE_FAIL`, `_TAAR_ERR_TIMEOUT` and `_TAAR_ERR_INTR` (cyrius 6.7.20 marks
+  a `var` as well as a function). They still go at 1.0.0.
+
+### Fixed
+
+- **AGNOS: a UDP reply queued behind strays is found at once.**
+  `taar_udp_recv` read one datagram per 5 ms poll, so with strays ahead of the
+  reply, which agnos queues since 1.57.20, a short timeout expired while the reply
+  was waiting. It now reads all the kernel can have queued on every poll.
+- **`programs/tcp-resolve-smoke.cyr` compiles.** It had not since 0.8.0 changed two
+  internal functions it calls, and nothing built it. CI now builds it and runs it.
+- **CI: a failed download of the cyrius installer passed as an installed toolchain.**
+  All five install steps piped `curl` into `sh`, and an empty script succeeds. They now
+  download the installer first, with retries, and then run it.
+
+### Toolchain
+
+- **cyrius 6.7.18 → 6.7.24.** `lib/` resolves to 21 files, one more than before
+  (`alloc_scope`, which `alloc` includes).
+- **The AGNOS harness boots agnos 1.58.2 with gnoboot 0.10.0** (were 1.57.19 and
+  0.9.0), each checked against the release's SHA-256.
+
+### Tests
+
+- **Unit suite: 221 → 236 assertions.** `dns-tcp-deadline` is new: a spent
+  deadline reads and sends nothing though it could, and a reply that stops short
+  ends at the deadline, not at the socket's earlier timeout. So is `stream-end`:
+  what a close, a reset, both and neither read as.
+- **`resolver.sh`: 20 → 31 checks.** Servers that keep sending without answering, a
+  TCP connect that takes seconds, a client stopped past its timeout, and a kernel
+  that refuses the clock.
+- **`tc_fallback.sh`: 7 → 8 cases**, the new one being the TCP smoke program.
+- **The AGNOS harness: 87 → 116 checks.** The connect deadline from both sides; a
+  reset, a refused read and a clean close told apart, with one fd slot free and
+  with none too; and a reply behind strays. agnos 1.57.20 queues four datagrams per
+  listener where it kept one, so the canary for that now pins the queue.
+- **35 mutations of the new code**, each turning a check red. One, the check for an
+  agnos too old to say how a stream ended, does so only on such a kernel (1.57.16,
+  by hand).
+- **yo, dig and whirl**, built at 6.7.24 against this bundle and otherwise
+  unchanged, compile for Linux and AGNOS and pass their unit suites.
+
 ### Documentation
 
-- **Filed upstream** for taar's open items, in each project's file-based
-  tracker:
-  - **cyrius** `issues/2026-11-09-syscalls-has-no-monotonic-clock.md`, with a
-    repro. The `syscalls` leaf can't read a monotonic clock, so a library pays
-    for all of `chrono` or writes a syscall literal (yo does). taar's
-    per-resolve deadline waits on this, or on yo adopting `chrono`, which is
-    now on yo's roadmap.
-  - **cyrius** `issues/2026-11-09-an-attribute-before-a-var-attaches-to-the-next-fn.md`,
-    with a repro. A `#deprecated` or `#must_use` written before a `var` or
-    `const` is not refused: it silently marks the next function, here an
-    unrelated one, with the constant's message, and lint stays at 0 warnings.
-    taar's deprecated-constant comments now say not to add one.
-  - **cyrius** `proposals/2026-11-09-deprecated-constants.md`, asking for
-    `#deprecated` on a `var` / `const`, so renamed constants like taar's
-    `IPV4_PARSE_FAIL` warn where they are read.
-  - **cyrius** issues 2026-11-04 and 2026-11-08 (agnos's epoll and
-    connect-deadline wrapper asks) each gain an "Also waiting: taar" section
-    naming taar's call sites.
-- **The roadmap's resolve-deadline item** points at those, and corrects "yo /
-  dig do not carry `chrono`": dig and whirl do, and only yo doesn't.
+- **[ADR 0003](docs/adr/0003-a-wait-ends-at-its-deadline.md)** is new: the connect
+  deadline, the bound on a resolve, and what the end of a stream reads as.
+- **ADR 0001** is amended by it, and its connect-deadline, reset and UDP-queue rows
+  are closed or accepted. One new row is open: on AGNOS a reset that follows the
+  peer's close hides the close, so a stream whose end had not been read is an error
+  where Linux says 0. The harness has a canary for it.
+- **ADR 0002**'s status line says that the constants now warn and that the AGNOS
+  connect answers `TAAR_ERR_TIMEOUT`.
+- **The AGNOS backend does not compile for aarch64**, and the roadmap and `state.md`
+  no longer say that it does. cyrius has no such target: 6.7.24 refuses `--aarch64`
+  with `--agnos`, and with `CYRIUS_TARGET_AGNOS=1` in its place. 6.7.18 ignored the
+  variable, so that build passed, but its image was the aarch64 Linux one, byte for
+  byte. The 1.0 criterion for aarch64 now waits on cyrius as well as on agnos.
+- **Filed upstream** after 0.9.1, and since shipped: a monotonic clock in the
+  `syscalls` leaf (cyrius 6.7.22), `#deprecated` on a `var` or `const` (6.7.20;
+  until then it marked the next function), and the agnos epoll and
+  connect-deadline wrappers (6.7.22).
 
 ## [0.9.1] - 2026-11-09
 

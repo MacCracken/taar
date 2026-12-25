@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # taar — resolver integration test (Linux): nameserver failover, resolv.conf
-# options, which answers are final, and a resolve surviving a signal.
+# options, which answers are final, a resolve surviving a signal, and how long
+# a server that never comes to the point can hold one.
 #
 # Each case runs in a private user + network + mount + PID namespace with its
 # own /etc/resolv.conf (a bind mount) and one or more fake nameservers
@@ -63,14 +64,17 @@ run() {
             mount -t tmpfs none /etc || exit 93
         fi
         t0=$(date +%s%N)
-        if [ "$sig" = stopcont ]; then
+        if [ "$sig" = stopcont ] || [ "$sig" = longstop ]; then
             # Stop the client while it waits on the slow server, then let it
             # go. With SO_RCVTIMEO set, Linux fails the interrupted recvfrom
             # with EINTR rather than restarting it, even with no handler.
             "$bin" >"$d/out" 2>/dev/null &
             c=$!
-            sleep 0.4; kill -STOP "$c"; sleep 0.3; kill -CONT "$c"
+            stop=0.3; [ "$sig" = longstop ] && stop=1.2
+            sleep 0.4; kill -STOP "$c"; sleep "$stop"; kill -CONT "$c"
             wait "$c"
+        elif [ "$sig" = noclock ]; then
+            python3 "$here/no_clock.py" "$bin" >"$d/out" 2>"$d/err"
         else
             "$bin" >"$d/out" 2>/dev/null
         fi
@@ -162,6 +166,44 @@ expect "no resolv.conf: 127.0.0.1 is asked, as glibc and musl do" "$WORK/noconf"
 
 run "$WORK/upper" "nameserver $NS1\n" - "$NS1:upper_echo"
 expect "a question echoed in another case is still our question" "$WORK/upper" "$A" "$NS1" 1
+
+# 0.10.0: a query waits one timeout in all, and so does its TCP retry. Both
+# servers send something every 0.4 s, sooner than the 1 s timeout; through
+# 0.9.1 that kept them alive for 8 datagrams or 18 reads.
+expect_ms() {   # <name> <case-dir> <at least> <less than>
+    t="$(ms "$2")"
+    [ "$t" -ge "$3" ] && [ "$t" -lt "$4" ] && ok "$1 ($t ms)" || bad "$1: took $t ms, wanted $3 to $4"
+}
+run "$WORK/strays" "nameserver $NS2\nnameserver $NS1\noptions timeout:1 attempts:1\n" - "$NS2:strays" "$NS1:full"
+expect "a server that sends only wrong-ID replies: the next one is asked" "$WORK/strays" "$A" "$NS2" 1 "$NS1" 1
+expect_ms "... after one timeout, however many replies it sends" "$WORK/strays" 900 2500
+
+run "$WORK/late" "nameserver $NS2\nnameserver $NS1\noptions timeout:2 attempts:1\n" - "$NS2:stray_late" "$NS1:full"
+expect "one wrong-ID reply just before the timeout: the next server is asked" "$WORK/late" "$A" "$NS2" 1 "$NS1" 1
+expect_ms "... at that timeout, not one more after the reply" "$WORK/late" 1900 3400
+
+run "$WORK/drip" "nameserver $NS1\noptions timeout:1 attempts:1\n" - "$NS1:tc_drip"
+expect "a TCP reply dripped a byte at a time: the UDP answer is used" "$WORK/drip" "$A" "$NS1" 1
+expect_ms "... after one timeout, however many bytes it sends" "$WORK/drip" 900 2500
+
+run "$WORK/tclate" "nameserver $NS1\noptions timeout:4 attempts:1\n" - "$NS1:tc_late"
+expect "a TCP connect that takes seconds, then no reply: the UDP answer is used" "$WORK/tclate" "$A" "$NS1" 1
+expect_ms "... after one timeout, the connect's time included" "$WORK/tclate" 3900 5800
+
+# The client is stopped until its 1 s is over, so the wait it resumes has nothing
+# left. A timeout of 0 set for it there would wait for ever.
+run "$WORK/longstop" "nameserver $NS2\nnameserver $NS1\noptions timeout:1 attempts:1\n" longstop "$NS2:silent" "$NS1:full"
+expect "a client stopped past its timeout asks the next server" "$WORK/longstop" "$A" "$NS2" 1 "$NS1" 1
+
+# A sandbox may refuse clock_gettime (no_clock.py's seccomp filter does). Each
+# wait then has its whole timeout, as through 0.9.1, and the count of datagrams
+# examined is what ends it: eight at 0.4 s apart. The time also shows that the
+# filter took effect: with a clock this is the case above, at 1 s.
+if [ "$(uname -m)" = x86_64 ]; then
+    run "$WORK/noclock" "nameserver $NS2\nnameserver $NS1\noptions timeout:1 attempts:1\n" noclock "$NS2:strays" "$NS1:full"
+    expect "no clock (seccomp): the wait still ends and the next server is asked" "$WORK/noclock" "$A" "$NS2" 1 "$NS1" 1
+    expect_ms "... after eight replies" "$WORK/noclock" 3000 6000
+fi
 
 # Answer validation (0.8.1): only records for the name asked, or its CNAME
 # chain, are an answer.

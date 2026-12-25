@@ -61,7 +61,23 @@ Modes (argv[1]):
   cname      a CNAME from the question to an alias,
              then the alias's A                         -> client follows the
                                                           chain: UDP_IP
-  bylabel    every mode above but tc_blackhole at once: each query's first
+  strays     a reply with the wrong ID every GAP_S,
+             STRAYS of them, and never the real one     -> client must give up on
+                                                          this server at its
+                                                          timeout, not start the
+                                                          wait afresh each time
+  stray_late one such reply at LATE_S, then silence     -> likewise
+  tc_drip    as tc_answer, but TCP serves its reply
+             one byte every GAP_S                       -> client must give the
+                                                          whole retry one timeout,
+                                                          then fall back to UDP_IP
+  tc_late    as tc_blackhole until LATE_S after the
+             query, when the client's next SYN gets
+             through; it is never answered               -> likewise: the time the
+                                                          connect took is part of
+                                                          the one timeout
+  bylabel    every mode above but tc_blackhole and
+             tc_late at once: each query's first
              label names its mode ("tc_huge.taar.test" behaves as tc_huge).
              One TCP listener serves them all, so the no-listener modes
              (tc_answer) are approximated by accepting and closing without a
@@ -90,10 +106,15 @@ ADDR = "127.0.0.53"
 SPOOF_PORT = 5353
 SPOOF_LEAD_S = 0.05           # how far the forgery runs ahead of the real reply
 SLOW_S = 1.5                  # the slow mode's reply delay
+GAP_S = 0.4                   # between the strays, and between tc_drip's bytes
+STRAYS = 12
+LATE_S = 1.6                  # stray_late's one reply; tc_late's queue opening up
 
 # What each mode does. tc: set TC on the UDP reply. keep: the UDP reply still
 # carries the answer. tcp: "serve" | "none" (no listener) | "blackhole".
 # bad_len: lie about the TCP frame length. spoof: forge a UDP reply first.
+# strays: only replies with the wrong ID, at these times. drip: the TCP reply a
+# byte at a time.
 MODES = {
     "full":         dict(tc=False, keep=True,  tcp="serve"),
     "tc":           dict(tc=True,  keep=False, tcp="serve"),
@@ -113,6 +134,10 @@ MODES = {
     "other_only":   dict(tc=False, keep=False, tcp="none", answers="other_only"),
     "cname":        dict(tc=False, keep=False, tcp="none", answers="cname"),
     "upper_echo":   dict(tc=False, keep=True,  tcp="none", upper=True),
+    "strays":       dict(tc=False, keep=False, tcp="none", strays=[GAP_S * i for i in range(1, STRAYS + 1)]),
+    "stray_late":   dict(tc=False, keep=False, tcp="none", strays=[LATE_S]),
+    "tc_drip":      dict(tc=True,  keep=True,  tcp="serve", drip=True),
+    "tc_late":      dict(tc=True,  keep=True,  tcp="blackhole", late=True),
 }
 
 MODE = sys.argv[1]
@@ -181,7 +206,7 @@ def behaviour(question):
     if not BYLABEL:
         return MODES[MODE]
     label = question[1:1 + question[0]].decode("ascii", "replace")
-    if label == "tc_blackhole":          # needs its own listener; not served here
+    if label in ("tc_blackhole", "tc_late"):   # need their own listener; not served here
         return None
     return MODES.get(label)
 
@@ -203,6 +228,13 @@ def serve_udp():
             continue
         if b.get("silent"):
             continue
+        if b.get("strays"):
+            stray = build(qid ^ 0xFFFF, q, SPOOF_IP, False, True)
+            for t in b["strays"]:
+                threading.Timer(t, s.sendto, (stray, addr)).start()
+            continue
+        if b.get("late"):                # take the filler out of the full queue
+            threading.Timer(LATE_S, _held[0].accept).start()
         if b.get("upper"):
             # Upper-case only the name's letters; label lengths and the
             # trailing QTYPE / QCLASS are left as they were.
@@ -253,6 +285,12 @@ def serve_tcp_conn(conn):
             # the client by accident, which is not the property under test.
             resp = resp + b"\x00" * (declared - len(resp))
         try:
+            if b.get("drip"):
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                for byte in struct.pack("!H", declared) + resp:
+                    time.sleep(GAP_S)
+                    conn.sendall(bytes([byte]))
+                return
             conn.sendall(struct.pack("!H", declared) + resp)
         except (BrokenPipeError, ConnectionResetError):
             # Expected in the passing case: the client refuses the frame
